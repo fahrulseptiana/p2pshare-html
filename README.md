@@ -7,6 +7,7 @@ Share text live between devices on the same network. Plain HTML, CSS and JavaScr
 1. Open the page on two devices connected to the same network.
 2. They find each other automatically and the status shows "Connected".
 3. Type in the box. The text appears on the other device.
+4. Press "Send file" (or drop files on the page) to send files to the connected device. The receiver taps Save or Share.
 
 No PIN, no account. Each device gets a random name like "Amber Fox". Text travels peer to peer over WebRTC and is not stored on any server.
 
@@ -19,6 +20,7 @@ No PIN, no account. Each device gets a random name like "Amber Fox". Text travel
 - A draft is saved in `localStorage`, so a reload does not lose your text.
 - Both devices must open the same link. The footer shows a room code; matching codes mean matching rooms.
 - Clear removes the text on every connected device after you confirm.
+- Files go directly between devices and stay in memory until saved or removed. Files over 512 MB are refused.
 
 ## Connection service
 
@@ -42,5 +44,6 @@ Try it locally with `python3 -m http.server 8000` and open `http://localhost:800
 - `js/signaling.js`: minimal MQTT over WebSocket signaling client
 - `js/rtc.js`: WebRTC mesh, trickle ICE, deterministic pairing, recovery
 - `js/textsync.js`: shared document, last write wins, chunked transfers
+- `js/filetransfer.js`: peer to peer file sending with progress and cancel
 - `js/codec.js`: gzip and base64url packing
 - `js/app.js`: UI wiring

@@ -1,10 +1,11 @@
 // App entry point: wires identity, signaling, WebRTC mesh, text sync and UI.
 
-import { resolveIdentity, deriveTopic, hueColor, randomId } from './identity.js?v=3';
-import { Signaling, resolveBrokers } from './signaling.js?v=3';
-import { packText, unpackText } from './codec.js?v=3';
-import { Mesh } from './rtc.js?v=3';
-import { TextSync } from './textsync.js?v=3';
+import { resolveIdentity, deriveTopic, hueColor, randomId } from './identity.js?v=4';
+import { Signaling, resolveBrokers } from './signaling.js?v=4';
+import { packText, unpackText } from './codec.js?v=4';
+import { Mesh } from './rtc.js?v=4';
+import { TextSync } from './textsync.js?v=4';
+import { FileTransfer, formatBytes } from './filetransfer.js?v=4';
 
 const $ = (id) => document.getElementById(id);
 
@@ -20,6 +21,11 @@ const els = {
   share: $('share'),
   clear: $('clear'),
   download: $('download'),
+  sendFile: $('send-file'),
+  fileInput: $('file-input'),
+  filesSection: $('files-section'),
+  filesList: $('files-list'),
+  dropOverlay: $('drop-overlay'),
   toast: $('toast'),
   room: $('room'),
   rtcHint: $('rtc-hint'),
@@ -44,6 +50,8 @@ let toastTimer = null;
 let captureKind = null; // 'offer' | 'answer' while a manual code is being made
 let captureHandler = null;
 let rtcHintTimer = null;
+let filetransfer = null;
+let prevConnected = new Set();
 
 function envelope(extra) {
   return {
@@ -117,6 +125,12 @@ function onPeers(list) {
   for (const id of textsync.peerIds()) {
     if (!connected.has(id)) textsync.detach(id);
   }
+  if (filetransfer) {
+    for (const id of prevConnected) {
+      if (!connected.has(id)) filetransfer.peerDisconnected(id);
+    }
+  }
+  prevConnected = connected;
   renderPeers();
   renderPill();
 }
@@ -250,6 +264,213 @@ function downloadText() {
   }
 }
 
+function fileStatusText(item) {
+  const who = item.peerName || 'Device';
+  const pct =
+    item.size > 0
+      ? Math.min(100, Math.round((item.bytes / item.size) * 100))
+      : item.status === 'sent' || item.status === 'received'
+        ? 100
+        : 0;
+  switch (item.status) {
+    case 'queued':
+      return item.direction === 'out' ? `Preparing for ${who}` : 'Preparing';
+    case 'offered':
+      return `Waiting for ${who}`;
+    case 'sending':
+      return `Sending to ${who}, ${pct}%`;
+    case 'sent':
+      return `Sent to ${who}`;
+    case 'receiving':
+      return `Receiving from ${who}, ${pct}%`;
+    case 'received':
+      return `Received from ${who}`;
+    case 'canceled':
+      return 'Canceled';
+    case 'failed':
+      return item.error ? `Failed: ${item.error}` : 'Failed';
+    default:
+      return item.status;
+  }
+}
+
+function isActiveTransfer(item) {
+  return (
+    item.status === 'queued' ||
+    item.status === 'offered' ||
+    item.status === 'sending' ||
+    item.status === 'receiving'
+  );
+}
+
+function fileActionButton(label, action, id, className) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = className;
+  btn.textContent = label;
+  btn.dataset.fileAction = action;
+  btn.dataset.id = id;
+  return btn;
+}
+
+function renderFiles() {
+  if (!filetransfer) return;
+  const items = filetransfer.list();
+  els.filesSection.hidden = items.length === 0;
+  els.filesList.textContent = '';
+  for (const item of items) {
+    const li = document.createElement('li');
+    li.className = 'file-card';
+    li.dataset.id = item.id;
+
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('class', 'icon file-icon');
+    icon.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#i-file');
+    icon.append(use);
+
+    const info = document.createElement('div');
+    info.className = 'file-info';
+
+    const name = document.createElement('div');
+    name.className = 'file-name';
+    name.textContent = item.name;
+    name.title = item.name;
+
+    const meta = document.createElement('div');
+    meta.className = 'file-meta';
+    meta.textContent = `${formatBytes(item.size)}, ${fileStatusText(item)}`;
+
+    info.append(name, meta);
+
+    if (isActiveTransfer(item)) {
+      const pct = item.size > 0 ? Math.min(100, Math.round((item.bytes / item.size) * 100)) : 0;
+      const bar = document.createElement('div');
+      bar.className = 'file-progress';
+      bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-valuemin', '0');
+      bar.setAttribute('aria-valuemax', '100');
+      bar.setAttribute('aria-valuenow', String(pct));
+      const fill = document.createElement('div');
+      fill.className = 'file-progress-fill';
+      fill.style.width = pct + '%';
+      bar.append(fill);
+      info.append(bar);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'file-actions';
+
+    if (item.direction === 'in' && item.status === 'received') {
+      actions.append(fileActionButton('Save', 'save', item.id, 'btn small primary'));
+      if (typeof navigator.share === 'function' && typeof navigator.canShare === 'function') {
+        actions.append(fileActionButton('Share', 'share', item.id, 'btn small'));
+      }
+    }
+    if (isActiveTransfer(item)) {
+      actions.append(fileActionButton('Cancel', 'cancel', item.id, 'btn small'));
+    } else {
+      actions.append(fileActionButton('Remove', 'remove', item.id, 'btn small'));
+    }
+
+    li.append(icon, info, actions);
+    els.filesList.append(li);
+  }
+}
+
+async function handleFileAction(action, id) {
+  if (!filetransfer) return;
+  if (action === 'cancel') {
+    filetransfer.cancel(id);
+    return;
+  }
+  if (action === 'remove') {
+    filetransfer.remove(id);
+    return;
+  }
+  const item = filetransfer.get(id);
+  if (!item) return;
+  if (action === 'save') {
+    if (!item.url) {
+      showToast('File is not ready yet');
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = item.url;
+    a.download = item.name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    showToast('Saved');
+    return;
+  }
+  if (action === 'share') {
+    try {
+      if (!item.blob) return;
+      const file = new File([item.blob], item.name, { type: item.mime || 'application/octet-stream' });
+      if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [file] })) {
+        showToast('Sharing files is not supported here');
+        return;
+      }
+      await navigator.share({ files: [file], title: item.name });
+    } catch (err) {
+      if (err && err.name !== 'AbortError') showToast('Could not share file');
+    }
+  }
+}
+
+function wireFiles() {
+  els.sendFile.addEventListener('click', () => els.fileInput.click());
+  els.fileInput.addEventListener('change', () => {
+    const files = Array.from(els.fileInput.files || []);
+    els.fileInput.value = '';
+    if (files.length) filetransfer.sendFiles(files);
+  });
+  els.filesList.addEventListener('click', (ev) => {
+    const target = ev.target;
+    const btn = target && typeof target.closest === 'function' ? target.closest('button[data-file-action]') : null;
+    if (!btn) return;
+    handleFileAction(btn.dataset.fileAction, btn.dataset.id);
+  });
+}
+
+function wireDropZone() {
+  let depth = 0;
+  const hasFiles = (ev) => {
+    const dt = ev.dataTransfer;
+    if (!dt || !dt.types) return false;
+    for (const t of dt.types) {
+      if (t === 'Files') return true;
+    }
+    return false;
+  };
+  window.addEventListener('dragenter', (ev) => {
+    if (!hasFiles(ev)) return;
+    ev.preventDefault();
+    depth += 1;
+    els.dropOverlay.hidden = false;
+  });
+  window.addEventListener('dragover', (ev) => {
+    if (!hasFiles(ev)) return;
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('dragleave', () => {
+    if (els.dropOverlay.hidden) return;
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) els.dropOverlay.hidden = true;
+  });
+  window.addEventListener('drop', (ev) => {
+    if (!hasFiles(ev)) return;
+    ev.preventDefault();
+    depth = 0;
+    els.dropOverlay.hidden = true;
+    const files = ev.dataTransfer ? Array.from(ev.dataTransfer.files || []) : [];
+    if (files.length) filetransfer.sendFiles(files);
+  });
+}
+
 function wireUi() {
   els.copy.addEventListener('click', copyText);
 
@@ -268,6 +489,8 @@ function wireUi() {
 
   els.download.addEventListener('click', downloadText);
 
+  wireFiles();
+  wireDropZone();
   wireManual();
 }
 
@@ -407,13 +630,33 @@ async function main() {
   });
   textsync.init();
 
+  filetransfer = new FileTransfer({
+    self,
+    transport: {
+      openPeerIds: () => mesh.connectedPeerIds(),
+      nameFor: (peerId) => {
+        const found = peerList.find((p) => p.id === peerId);
+        return found ? found.name : 'Device';
+      },
+      sendJson: (peerId, msg) => mesh.sendJson(peerId, msg),
+      sendBinary: (peerId, buf) => mesh.sendBinary(peerId, buf),
+      waitWritable: (peerId) => mesh.waitWritable(peerId),
+    },
+    onChange: renderFiles,
+    onNotify: showToast,
+  });
+
   mesh = new Mesh({
     self,
     send: signalSend,
     onPeers,
     onChannelOpen: (peerId, dc) => textsync.attach(peerId, dc),
     onChannelClose: (peerId) => textsync.detach(peerId),
-    onMessage: (peerId, msg) => textsync.handleMessage(peerId, msg),
+    onMessage: (peerId, msg) => {
+      textsync.handleMessage(peerId, msg);
+      filetransfer.handleMessage(peerId, msg);
+    },
+    onBinaryMessage: (peerId, data) => filetransfer.handleBinary(peerId, data),
   });
 
   const topic = deriveTopic(location.origin + location.pathname);

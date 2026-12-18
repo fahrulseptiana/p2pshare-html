@@ -5,7 +5,7 @@
 // when (rev, sender) is strictly greater than its own. Large documents are
 // split into chunks with backpressure so 1 MB pastes arrive intact.
 
-import { randomId } from './identity.js?v=3';
+import { randomId } from './identity.js?v=4';
 
 const CHUNK_SIZE = 12000; // characters per chunk message
 const MAX_CHUNKS = 4000; // sanity cap for incoming transfers

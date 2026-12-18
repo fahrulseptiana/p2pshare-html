@@ -8,7 +8,7 @@
 // candidate follows as its own small message. Manual (hand-carried) pairs
 // still embed fully gathered candidates in the single code.
 
-import { randomId } from './identity.js?v=3';
+import { randomId } from './identity.js?v=4';
 
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -67,13 +67,14 @@ function candidateToJson(candidate) {
 }
 
 export class Mesh {
-  constructor({ self, send, onPeers, onChannelOpen, onChannelClose, onMessage }) {
+  constructor({ self, send, onPeers, onChannelOpen, onChannelClose, onMessage, onBinaryMessage }) {
     this.self = self;
     this.send = send;
     this.onPeers = onPeers || (() => {});
     this.onChannelOpen = onChannelOpen || (() => {});
     this.onChannelClose = onChannelClose || (() => {});
     this.onMessage = onMessage || (() => {});
+    this.onBinaryMessage = onBinaryMessage || (() => {});
     this.peers = new Map();
     this.recoveries = new Map();
     this.closed = false;
@@ -130,6 +131,55 @@ export class Mesh {
     if (!peer) return;
     this.recoveries.delete(id);
     this._destroyPeer(peer);
+  }
+
+  connectedPeerIds() {
+    const ids = [];
+    for (const peer of this.peers.values()) {
+      if (!peer.pending && peer.state === 'connected' && peer.dc && peer.dc.readyState === 'open') {
+        ids.push(peer.id);
+      }
+    }
+    return ids;
+  }
+
+  sendJson(peerId, obj) {
+    const peer = this.peers.get(peerId);
+    if (!peer || !peer.dc || peer.dc.readyState !== 'open') return false;
+    return sendRaw(peer.dc, obj);
+  }
+
+  sendBinary(peerId, buffer) {
+    const peer = this.peers.get(peerId);
+    if (!peer || !peer.dc || peer.dc.readyState !== 'open') return false;
+    try {
+      peer.dc.send(buffer);
+      return true;
+    } catch (err) {
+      console.warn('[mesh] binary send failed', err && err.message ? err.message : err);
+      return false;
+    }
+  }
+
+  waitWritable(peerId, highWater = 512 * 1024) {
+    const peer = this.peers.get(peerId);
+    if (!peer || !peer.dc || peer.dc.readyState !== 'open') return Promise.resolve(false);
+    const dc = peer.dc;
+    if (dc.bufferedAmount < highWater) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        dc.removeEventListener('bufferedamountlow', onLow);
+        resolve(dc.readyState === 'open');
+      };
+      const onLow = () => finish();
+      timer = setTimeout(finish, 2000);
+      dc.addEventListener('bufferedamountlow', onLow);
+    });
   }
 
   // Start a manual offer without knowing the other device's id yet.
@@ -358,6 +408,7 @@ export class Mesh {
 
   _setupChannel(peer, dc) {
     peer.dc = dc;
+    dc.binaryType = 'arraybuffer';
     dc.bufferedAmountLowThreshold = 128 * 1024;
     dc.onopen = () => {
       if (this.peers.get(peer.id) !== peer) {
@@ -378,6 +429,15 @@ export class Mesh {
       this._notify();
     };
     dc.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') {
+        peer.lastPong = Date.now();
+        try {
+          this.onBinaryMessage(peer.id, ev.data);
+        } catch (err) {
+          console.warn('[mesh] onBinaryMessage failed', err);
+        }
+        return;
+      }
       let msg;
       try {
         msg = JSON.parse(ev.data);
