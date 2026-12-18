@@ -262,7 +262,6 @@ export class Mesh {
       this.peers.delete(peer.id);
       peer.pending = false;
       peer.id = meta.id;
-      peer.offerId = peer.offerId;
       this.peers.set(peer.id, peer);
       this._notify();
     }
