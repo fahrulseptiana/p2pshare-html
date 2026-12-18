@@ -20,10 +20,10 @@ No PIN, no account. Each device gets a random name like "Amber Fox". Text travel
 
 ## Connection service
 
-Only the handshake is relayed. Your text never goes through it.
+Only the handshake is relayed, as small messages over MQTT. Your text never goes through it.
 
-- Default: `ntfy.sh` (`wss://ntfy.sh/<topic>/ws` to subscribe, `https://ntfy.sh/<topic>` to publish).
-- Override with `?relay=https://your.ntfy.host` or `#relay=https://your.ntfy.host`. Any ntfy compatible server works, including your own.
+- Default: two public MQTT-over-WebSocket brokers, used in parallel: `wss://broker.emqx.io:8084/mqtt` and `wss://broker.hivemq.com:8884/mqtt`.
+- Override with `?relay=wss://your.broker:8084/mqtt` or `#relay=...` (comma separated for several). Any MQTT broker with WebSocket support works, including your own Mosquitto or EMQX. Devices must open the same page URL, so the override is shared with the link.
 
 ## Hosting on GitHub Pages
 
@@ -37,7 +37,7 @@ Try it locally with `python3 -m http.server 8000` and open `http://localhost:800
 
 - `index.html`, `styles.css`: page shell and styles
 - `js/identity.js`: random device id, friendly name, room topic
-- `js/signaling.js`: relay WebSocket and publish client
+- `js/signaling.js`: minimal MQTT over WebSocket signaling client
 - `js/rtc.js`: WebRTC mesh, deterministic pairing, recovery
 - `js/textsync.js`: shared document, last write wins, chunked transfers
 - `js/codec.js`: gzip and base64url packing

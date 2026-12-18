@@ -1,7 +1,7 @@
 // App entry point: wires identity, signaling, WebRTC mesh, text sync and UI.
 
 import { resolveIdentity, deriveTopic, hueColor, randomId } from './identity.js';
-import { Signaling, resolveRelayBase } from './signaling.js';
+import { Signaling, resolveBrokers } from './signaling.js';
 import { packText, unpackText } from './codec.js';
 import { Mesh } from './rtc.js';
 import { TextSync } from './textsync.js';
@@ -390,7 +390,7 @@ async function main() {
   });
 
   signaling = new Signaling({
-    base: resolveRelayBase(),
+    brokers: resolveBrokers(),
     topic: deriveTopic(location.origin + location.pathname),
     senderId: self.id,
     onEnvelope,
