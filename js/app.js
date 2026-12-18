@@ -1,10 +1,10 @@
 // App entry point: wires identity, signaling, WebRTC mesh, text sync and UI.
 
-import { resolveIdentity, deriveTopic, hueColor, randomId } from './identity.js';
-import { Signaling, resolveBrokers } from './signaling.js';
-import { packText, unpackText } from './codec.js';
-import { Mesh } from './rtc.js';
-import { TextSync } from './textsync.js';
+import { resolveIdentity, deriveTopic, hueColor, randomId } from './identity.js?v=3';
+import { Signaling, resolveBrokers } from './signaling.js?v=3';
+import { packText, unpackText } from './codec.js?v=3';
+import { Mesh } from './rtc.js?v=3';
+import { TextSync } from './textsync.js?v=3';
 
 const $ = (id) => document.getElementById(id);
 
@@ -21,6 +21,8 @@ const els = {
   clear: $('clear'),
   download: $('download'),
   toast: $('toast'),
+  room: $('room'),
+  rtcHint: $('rtc-hint'),
   banner: $('relay-banner'),
   manualToggle: $('manual-toggle'),
   manual: $('manual'),
@@ -41,6 +43,7 @@ let peerList = [];
 let toastTimer = null;
 let captureKind = null; // 'offer' | 'answer' while a manual code is being made
 let captureHandler = null;
+let rtcHintTimer = null;
 
 function envelope(extra) {
   return {
@@ -89,7 +92,7 @@ async function onEnvelope(env) {
       mesh.considerPeer({ id: env.sender, name: env.name, hue: env.hue });
     } else if (env.kind === 'here') {
       mesh.considerPeer({ id: env.sender, name: env.name, hue: env.hue });
-    } else if (env.kind === 'offer' || env.kind === 'answer') {
+    } else if (env.kind === 'offer' || env.kind === 'answer' || env.kind === 'ice') {
       await mesh.handleSignal(env);
     } else if (env.kind === 'bye') {
       mesh.removePeer(env.sender);
@@ -118,6 +121,26 @@ function onPeers(list) {
   renderPill();
 }
 
+function updateRtcHint(connected) {
+  if (connected > 0 || peerList.length === 0) {
+    if (rtcHintTimer) {
+      clearTimeout(rtcHintTimer);
+      rtcHintTimer = null;
+    }
+    els.rtcHint.hidden = true;
+    return;
+  }
+  if (els.rtcHint.hidden && !rtcHintTimer) {
+    rtcHintTimer = setTimeout(() => {
+      rtcHintTimer = null;
+      const stuck = peerList.length > 0 && peerList.every((p) => p.state !== 'connected');
+      if (!stuck) return;
+      els.rtcHint.textContent = 'Found the other device but no direct connection yet. Keep both devices on the same Wi-Fi, allow local network access if your browser asks, and avoid guest networks. Retrying automatically.';
+      els.rtcHint.hidden = false;
+    }, 6000);
+  }
+}
+
 function renderPill() {
   const connected = peerList.filter((p) => p.state === 'connected').length;
   let text;
@@ -125,6 +148,9 @@ function renderPill() {
   if (connected > 0) {
     text = connected === 1 ? 'Connected to 1 device' : `Connected to ${connected} devices`;
     state = 'ok';
+  } else if (peerList.length > 0) {
+    text = peerList.length === 1 ? `Connecting to ${peerList[0].name}` : `Connecting to ${peerList.length} devices`;
+    state = 'wait';
   } else if (relayStatus === 'open') {
     text = 'Waiting for your other device';
     state = 'wait';
@@ -137,6 +163,7 @@ function renderPill() {
   }
   els.pill.dataset.state = state;
   els.pillText.textContent = text;
+  updateRtcHint(connected);
 }
 
 function renderPeers() {
@@ -389,9 +416,12 @@ async function main() {
     onMessage: (peerId, msg) => textsync.handleMessage(peerId, msg),
   });
 
+  const topic = deriveTopic(location.origin + location.pathname);
+  els.room.textContent = 'Room ' + topic;
+
   signaling = new Signaling({
     brokers: resolveBrokers(),
-    topic: deriveTopic(location.origin + location.pathname),
+    topic,
     senderId: self.id,
     onEnvelope,
     onStatus: onRelayStatus,

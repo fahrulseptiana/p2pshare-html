@@ -8,7 +8,7 @@
   <meta name="description" content="Share text live between devices on the same network. Peer to peer, no account, no server.">
   <title>P2P Text Share</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%234d8dff'/%3E%3Cpath d='M7 9h10M7 13h6' stroke='%23fff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=3">
 </head>
 <body>
   <svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
@@ -27,7 +27,7 @@
           <span>You are <strong id="me-name">...</strong></span>
         </div>
       </div>
-      <p class="hint">Open this same page on your other device and it connects automatically. Anything you type here appears there too.</p>
+      <p class="hint">Open this same page on your other device on the same Wi-Fi. It connects automatically and anything you type here appears there too. If your browser asks for local network access, allow it.</p>
     </header>
 
     <div class="status-row">
@@ -37,6 +37,8 @@
       </div>
       <ul id="peers" class="peers" aria-label="Connected devices"></ul>
     </div>
+
+    <p id="rtc-hint" class="hint" hidden role="status" aria-live="polite"></p>
 
     <section id="relay-banner" class="banner" hidden aria-live="polite">
       <p>Could not reach the connection service. You can still pair two devices by hand.</p>
@@ -63,7 +65,7 @@
     </main>
 
     <footer class="bottom">
-      <div class="meta"><span id="count">0 characters</span></div>
+      <div class="meta"><span id="count">0 characters</span><span id="room" class="room"></span></div>
       <div class="actions">
         <button id="copy" class="btn primary" type="button"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>Copy</button>
         <button id="share" class="btn" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-share"/></svg>Share</button>
@@ -76,6 +78,6 @@
   </div>
 
   <noscript><p class="noscript">This app needs JavaScript to connect devices.</p></noscript>
-  <script type="module" src="js/app.js"></script>
+  <script type="module" src="js/app.js?v=3"></script>
 </body>
 </html>

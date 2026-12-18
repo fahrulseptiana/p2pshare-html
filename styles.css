@@ -68,7 +68,7 @@ button, textarea { font: inherit; color: inherit; }
 .hint { color: var(--muted); font-size: 13px; line-height: 1.4; }
 
 .status-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.pill { font-weight: 600; }
+.pill { font-weight: 600; white-space: normal; }
 .pill[data-state="ok"] .dot { background: var(--ok); }
 .pill[data-state="wait"] .dot { background: var(--warn); animation: pulse 1.6s ease-in-out infinite; }
 .pill[data-state="warn"] .dot { background: var(--warn); animation: pulse 1.2s ease-in-out infinite; }
@@ -157,7 +157,16 @@ textarea.code {
 .editor::placeholder { color: #6b7486; }
 
 .bottom { display: flex; flex-direction: column; gap: 8px; }
-.meta { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 12px;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.room { color: var(--muted); white-space: nowrap; }
 
 .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 8px; }
 

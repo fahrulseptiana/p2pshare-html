@@ -13,9 +13,11 @@ No PIN, no account. Each device gets a random name like "Amber Fox". Text travel
 ## Notes
 
 - The room is tied to the page URL: anyone who opens the same URL can join while you are on the page.
-- Devices must be on the same local network. No STUN or TURN relay is used.
+- Devices must be on the same local network. A public STUN server is used as a fallback to find a route; no TURN relay is used, so text still goes directly between devices.
+- If your browser asks for local network access, allow it. Guest Wi-Fi and client isolation networks block device to device traffic.
 - If the connection service cannot be reached, a "Pair by hand" option appears. It swaps two codes and works best between two computers.
 - A draft is saved in `localStorage`, so a reload does not lose your text.
+- Both devices must open the same link. The footer shows a room code; matching codes mean matching rooms.
 - Clear removes the text on every connected device after you confirm.
 
 ## Connection service
@@ -38,7 +40,7 @@ Try it locally with `python3 -m http.server 8000` and open `http://localhost:800
 - `index.html`, `styles.css`: page shell and styles
 - `js/identity.js`: random device id, friendly name, room topic
 - `js/signaling.js`: minimal MQTT over WebSocket signaling client
-- `js/rtc.js`: WebRTC mesh, deterministic pairing, recovery
+- `js/rtc.js`: WebRTC mesh, trickle ICE, deterministic pairing, recovery
 - `js/textsync.js`: shared document, last write wins, chunked transfers
 - `js/codec.js`: gzip and base64url packing
 - `js/app.js`: UI wiring

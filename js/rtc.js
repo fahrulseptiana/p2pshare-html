@@ -4,20 +4,23 @@
 // smaller id creates the RTCPeerConnection and sends the offer. The larger
 // id only ever answers. No coordinator, no offer glare, any device count.
 //
-// ICE candidates are gathered fully before sending the offer/answer, so one
-// negotiation costs exactly two relay messages and the SDP stays small.
+// Relay pairs use trickle ICE: the offer/answer goes out right away and each
+// candidate follows as its own small message. Manual (hand-carried) pairs
+// still embed fully gathered candidates in the single code.
 
-import { randomId } from './identity.js';
+import { randomId } from './identity.js?v=3';
 
-const ICE_SERVERS = []; // Same network only: host candidates, no STUN or TURN.
-const NEGOTIATION_TIMEOUT = 9000;
+const ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+const NEGOTIATION_TIMEOUT = 6000;
 const MANUAL_TIMEOUT = 10 * 60 * 1000; // hand-carried codes can take a while
 const PING_INTERVAL = 3000;
 const PONG_TIMEOUT = 12000;
-const MAX_RECOVERY = 3;
 const RECOVERY_WINDOW = 60000;
 
-function waitForIce(pc, timeout = 1500) {
+function waitForIce(pc, timeout = 2500) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve) => {
     let done = false;
@@ -45,6 +48,22 @@ function sendRaw(dc, obj) {
     console.warn('[mesh] channel send failed', err && err.message ? err.message : err);
   }
   return false;
+}
+
+function candidateToJson(candidate) {
+  if (!candidate || !candidate.candidate) return null;
+  try {
+    if (typeof candidate.toJSON === 'function') {
+      const j = candidate.toJSON();
+      if (j && j.candidate) return j;
+    }
+  } catch {}
+  return {
+    candidate: candidate.candidate,
+    sdpMid: candidate.sdpMid,
+    sdpMLineIndex: candidate.sdpMLineIndex,
+    usernameFragment: candidate.usernameFragment,
+  };
 }
 
 export class Mesh {
@@ -101,7 +120,6 @@ export class Mesh {
         existing.meta = clean;
         this._notify();
       }
-      if (existing.state === 'failed') this._recoverNow(existing);
       return;
     }
     this._createPeer(clean, this.self.id < clean.id, { pending: false });
@@ -139,7 +157,7 @@ export class Mesh {
     try {
       if (env.kind === 'offer') await this._onOffer(meta, env);
       else if (env.kind === 'answer') await this._onAnswer(meta, env);
-      // 'ice' is unused: we exchange fully gathered SDP instead of trickling.
+      else if (env.kind === 'ice') await this._onIce(meta, env);
     } catch (err) {
       console.warn('[mesh] signal failed', env.kind, err && err.message ? err.message : err);
     }
@@ -155,6 +173,11 @@ export class Mesh {
       initiator,
       pending,
       manual: pending || manual,
+      trickle: false,
+      trickleTo: null,
+      trickleLive: false,
+      localIce: [],
+      pendingIce: [],
       state: 'negotiating',
       latency: null,
       offerId: null,
@@ -202,12 +225,47 @@ export class Mesh {
     return peer;
   }
 
+  _armTrickle(peer, to) {
+    peer.trickle = true;
+    peer.trickleTo = to;
+    peer.trickleLive = false;
+    peer.localIce = [];
+    peer.pc.addEventListener('icecandidate', (ev) => {
+      if (this.peers.get(peer.id) !== peer) return;
+      const cand = candidateToJson(ev.candidate);
+      if (!cand) return;
+      if (peer.trickleLive) {
+        this._emit({ kind: 'ice', to: peer.trickleTo, ice: cand });
+      } else {
+        peer.localIce.push(cand);
+      }
+    });
+  }
+
+  _flushLocalIce(peer) {
+    const queued = peer.localIce || [];
+    peer.localIce = [];
+    peer.trickleLive = true;
+    for (const cand of queued) {
+      this._emit({ kind: 'ice', to: peer.trickleTo, ice: cand });
+    }
+  }
+
+  _flushRemoteIce(peer) {
+    const queued = peer.pendingIce || [];
+    peer.pendingIce = [];
+    for (const cand of queued) {
+      peer.pc.addIceCandidate(cand).catch(() => {});
+    }
+  }
+
   async _negotiate(peer) {
     const offerId = randomId();
     peer.offerId = offerId;
+    if (!peer.pending) this._armTrickle(peer, peer.id);
     const offer = await peer.pc.createOffer();
     await peer.pc.setLocalDescription(offer);
-    await waitForIce(peer.pc);
+    if (!peer.trickle) await waitForIce(peer.pc);
     if (this.peers.get(peer.id) !== peer) return;
     await this._emit({
       kind: 'offer',
@@ -215,20 +273,27 @@ export class Mesh {
       oid: offerId,
       sdp: peer.pc.localDescription.sdp,
     });
+    if (peer.trickle) this._flushLocalIce(peer);
   }
 
   async _onOffer(meta, env) {
     const existing = this.peers.get(meta.id);
     // If we are the designated offerer for this pair, ignore stray offers.
     if (existing && meta.id > this.self.id) return;
+    const queuedIce = existing ? existing.pendingIce || [] : [];
     if (existing) this._destroyPeer(existing, { silent: true });
 
     // Offers with no `to` come from a hand-carried invite code.
-    const peer = this._createPeer(meta, false, { pending: false, manual: !env.to });
+    const manual = !env.to;
+    const peer = this._createPeer(meta, false, { pending: false, manual });
+    if (queuedIce.length) peer.pendingIce.push(...queuedIce);
+    if (!manual) this._armTrickle(peer, meta.id);
+
     await peer.pc.setRemoteDescription({ type: 'offer', sdp: env.sdp });
+    this._flushRemoteIce(peer);
     const answer = await peer.pc.createAnswer();
     await peer.pc.setLocalDescription(answer);
-    await waitForIce(peer.pc);
+    if (!peer.trickle) await waitForIce(peer.pc);
     if (this.peers.get(peer.id) !== peer) return;
     await this._emit({
       kind: 'answer',
@@ -236,6 +301,7 @@ export class Mesh {
       re: env.oid || null,
       sdp: peer.pc.localDescription.sdp,
     });
+    if (peer.trickle) this._flushLocalIce(peer);
   }
 
   async _onAnswer(meta, env) {
@@ -274,7 +340,20 @@ export class Mesh {
       hue: typeof meta.hue === 'number' ? meta.hue : peer.meta.hue,
     };
     await peer.pc.setRemoteDescription({ type: 'answer', sdp: env.sdp });
+    this._flushRemoteIce(peer);
     this._notify();
+  }
+
+  async _onIce(meta, env) {
+    const peer = this.peers.get(meta.id);
+    if (!peer || !env.ice) return;
+    if (!peer.pc.remoteDescription) {
+      peer.pendingIce.push(env.ice);
+      return;
+    }
+    try {
+      await peer.pc.addIceCandidate(env.ice);
+    } catch {}
   }
 
   _setupChannel(peer, dc) {
@@ -372,12 +451,10 @@ export class Mesh {
     if (!rec || now - rec.firstAt > RECOVERY_WINDOW) rec = { n: 0, firstAt: now };
     rec.n += 1;
     this.recoveries.set(peer.id, rec);
-    if (rec.n > MAX_RECOVERY) {
-      this._destroyPeer(peer);
-      return;
-    }
 
-    const delay = Math.min(700 * 2 ** (rec.n - 1), 4000);
+    // Keep retrying with capped backoff. A transient failure (busy radio,
+    // slow candidate) should never leave two devices stuck on "Waiting".
+    const delay = Math.min(600 * 2 ** Math.min(rec.n - 1, 4), 6000);
     peer.recTimer = setTimeout(() => {
       if (this.closed || this.peers.get(peer.id) !== peer || peer.state !== 'failed') return;
       const meta = { ...peer.meta };
@@ -388,12 +465,6 @@ export class Mesh {
         this._emit({ kind: 'here', to: meta.id, recover: true });
       }
     }, delay);
-  }
-
-  _recoverNow(peer) {
-    const meta = { ...peer.meta };
-    this._destroyPeer(peer);
-    if (this.self.id < meta.id) this._createPeer(meta, true, { pending: false });
   }
 
   _stopPing(peer) {
