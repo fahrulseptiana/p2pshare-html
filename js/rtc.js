@@ -11,6 +11,7 @@ import { randomId } from './identity.js';
 
 const ICE_SERVERS = []; // Same network only: host candidates, no STUN or TURN.
 const NEGOTIATION_TIMEOUT = 9000;
+const MANUAL_TIMEOUT = 10 * 60 * 1000; // hand-carried codes can take a while
 const PING_INTERVAL = 3000;
 const PONG_TIMEOUT = 12000;
 const MAX_RECOVERY = 3;
@@ -144,7 +145,7 @@ export class Mesh {
     }
   }
 
-  _createPeer(meta, initiator, { pending = false } = {}) {
+  _createPeer(meta, initiator, { pending = false, manual = false } = {}) {
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     const peer = {
       id: meta.id,
@@ -153,6 +154,7 @@ export class Mesh {
       dc: null,
       initiator,
       pending,
+      manual: pending || manual,
       state: 'negotiating',
       latency: null,
       offerId: null,
@@ -187,7 +189,7 @@ export class Mesh {
 
     peer.negTimer = setTimeout(() => {
       if (this.peers.get(peer.id) === peer && peer.state === 'negotiating') this._fail(peer);
-    }, NEGOTIATION_TIMEOUT);
+    }, peer.manual ? MANUAL_TIMEOUT : NEGOTIATION_TIMEOUT);
 
     this._notify();
 
@@ -221,7 +223,8 @@ export class Mesh {
     if (existing && meta.id > this.self.id) return;
     if (existing) this._destroyPeer(existing, { silent: true });
 
-    const peer = this._createPeer(meta, false, { pending: false });
+    // Offers with no `to` come from a hand-carried invite code.
+    const peer = this._createPeer(meta, false, { pending: false, manual: !env.to });
     await peer.pc.setRemoteDescription({ type: 'offer', sdp: env.sdp });
     const answer = await peer.pc.createAnswer();
     await peer.pc.setLocalDescription(answer);

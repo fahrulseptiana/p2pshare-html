@@ -1,1 +1,44 @@
 # P2P Text Share
+
+Share text live between devices on the same network. Plain HTML, CSS and JavaScript. No build step, no dependencies.
+
+## Use
+
+1. Open the page on two devices connected to the same network.
+2. They find each other automatically and the status shows "Connected".
+3. Type in the box. The text appears on the other device.
+
+No PIN, no account. Each device gets a random name like "Amber Fox". Text travels peer to peer over WebRTC and is not stored on any server.
+
+## Notes
+
+- The room is tied to the page URL: anyone who opens the same URL can join while you are on the page.
+- Devices must be on the same local network. No STUN or TURN relay is used.
+- If the connection service cannot be reached, a "Pair by hand" option appears. It swaps two codes and works best between two computers.
+- A draft is saved in `localStorage`, so a reload does not lose your text.
+- Clear removes the text on every connected device after you confirm.
+
+## Connection service
+
+Only the handshake is relayed. Your text never goes through it.
+
+- Default: `ntfy.sh` (`wss://ntfy.sh/<topic>/ws` to subscribe, `https://ntfy.sh/<topic>` to publish).
+- Override with `?relay=https://your.ntfy.host` or `#relay=https://your.ntfy.host`. Any ntfy compatible server works, including your own.
+
+## Hosting on GitHub Pages
+
+1. Push this folder to a GitHub repository.
+2. In the repository: Settings > Pages > Deploy from a branch > branch `main`, folder `/ (root)`.
+3. Open the published URL on each device.
+
+Try it locally with `python3 -m http.server 8000` and open `http://localhost:8000`.
+
+## Files
+
+- `index.html`, `styles.css`: page shell and styles
+- `js/identity.js`: random device id, friendly name, room topic
+- `js/signaling.js`: relay WebSocket and publish client
+- `js/rtc.js`: WebRTC mesh, deterministic pairing, recovery
+- `js/textsync.js`: shared document, last write wins, chunked transfers
+- `js/codec.js`: gzip and base64url packing
+- `js/app.js`: UI wiring
