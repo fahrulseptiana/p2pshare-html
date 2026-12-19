@@ -1,6 +1,6 @@
-# P2P Text Share
+# P2P Share
 
-Share text live between devices on the same network. Plain HTML, CSS and JavaScript. No build step, no dependencies.
+Share text and files live between devices on the same network. Plain HTML, CSS and JavaScript. No build step, no dependencies.
 
 ## Use
 
