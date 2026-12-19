@@ -1,18 +1,49 @@
 // Peer to peer file sharing over the WebRTC data channels.
 //
-// Control messages are small JSON objects (offer, accept, end, complete,
-// cancel). File bytes travel as binary frames: 1 marker byte, 1 length byte,
-// the 10 character transfer id, then the payload. Frames are 16 KB, paced by
-// the data channel buffer. One outgoing job runs at a time per peer, so the
-// frames of different files never interleave.
+// Control messages are small JSON objects (offer, accept, end, cancel). File
+// bytes travel as binary frames: 1 marker byte, 1 length byte, the 10
+// character transfer id, then the payload. Frames are 16 KB, paced by the
+// data channel buffer. One outgoing job runs at a time per peer, so frames of
+// different files never interleave.
 
-import { randomId } from './identity.js?v=4';
+import { randomId } from './identity.js?v=5';
 
 const CHUNK_SIZE = 16 * 1024;
 const MAX_FILE_SIZE = 512 * 1024 * 1024;
 const OFFER_TIMEOUT_MS = 30000;
 const FRAME_MARKER = 1;
 const ID_LEN = 10; // length of randomId()
+
+const ACTIVE_STATUSES = new Set(['queued', 'offered', 'sending', 'receiving']);
+
+export function isTransferActive(item) {
+  return ACTIVE_STATUSES.has(item.status);
+}
+
+export function transferPercent(item) {
+  if (item.size > 0) return Math.min(100, Math.round((item.bytes / item.size) * 100));
+  return item.status === 'sent' || item.status === 'received' ? 100 : 0;
+}
+
+export function formatBytes(n) {
+  if (!Number.isFinite(n) || n < 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let value = n;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  if (unit === 0) return `${Math.round(value)} B`;
+  return `${value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function safeName(name) {
+  const raw = typeof name === 'string' && name ? name : 'file';
+  const parts = raw.split(/[\\/]/);
+  const clean = parts[parts.length - 1].trim();
+  return clean || 'file';
+}
 
 function frameFor(id, bytes) {
   const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -37,29 +68,41 @@ function parseFrame(data) {
   return { id, bytes: bytes.subarray(2 + idLen) };
 }
 
-export function formatBytes(n) {
-  if (!Number.isFinite(n) || n < 0) return '';
-  if (n < 1024) return `${Math.round(n)} B`;
-  const units = ['KB', 'MB', 'GB'];
-  let value = n;
-  let unit = -1;
-  do {
-    value /= 1024;
-    unit += 1;
-  } while (value >= 1024 && unit < units.length - 1);
-  return `${value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+function createItem(fields) {
+  return {
+    direction: 'out',
+    peerId: '',
+    peerName: 'Device',
+    name: 'file',
+    size: 0,
+    mime: 'application/octet-stream',
+    status: 'queued',
+    bytes: 0,
+    error: '',
+    createdAt: Date.now(),
+    aborted: false,
+    ...fields,
+  };
 }
 
-function safeName(name) {
-  const raw = typeof name === 'string' && name ? name : 'file';
-  const parts = raw.split(/[\\/]/);
-  const clean = parts[parts.length - 1].trim();
-  return clean || 'file';
+function publicItem(t) {
+  return {
+    id: t.id,
+    direction: t.direction,
+    peerId: t.peerId,
+    peerName: t.peerName,
+    name: t.name,
+    size: t.size,
+    mime: t.mime,
+    status: t.status,
+    bytes: t.bytes,
+    error: t.error,
+    createdAt: t.createdAt,
+  };
 }
 
 export class FileTransfer {
-  constructor({ self, transport, onChange, onNotify }) {
-    this.self = self;
+  constructor({ transport, onChange, onNotify }) {
     this.transport = transport;
     this.onChange = onChange || (() => {});
     this.onNotify = onNotify || (() => {});
@@ -81,36 +124,18 @@ export class FileTransfer {
     return this.transport.openPeerIds().includes(peerId);
   }
 
+  _sendCancel(peerId, id, reason = 'canceled') {
+    this.transport.sendJson(peerId, { type: 'file-cancel', id, reason });
+  }
+
   list() {
-    return [...this.items.values()]
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .map((t) => ({
-        id: t.id,
-        direction: t.direction,
-        peerId: t.peerId,
-        peerName: t.peerName,
-        name: t.name,
-        size: t.size,
-        mime: t.mime,
-        status: t.status,
-        bytes: t.bytes,
-        error: t.error,
-        createdAt: t.createdAt,
-      }));
+    return [...this.items.values()].sort((a, b) => b.createdAt - a.createdAt).map(publicItem);
   }
 
   get(id) {
     const t = this.items.get(id);
     if (!t) return null;
-    return {
-      id: t.id,
-      direction: t.direction,
-      name: t.name,
-      mime: t.mime,
-      blob: t.blob || null,
-      url: t.url || null,
-      status: t.status,
-    };
+    return { ...publicItem(t), blob: t.blob || null, url: t.url || null };
   }
 
   _touch(immediate = false) {
@@ -156,23 +181,16 @@ export class FileTransfer {
   }
 
   _queueOutgoing(file, peerId) {
-    const id = randomId();
-    const item = {
-      id,
-      direction: 'out',
+    const item = createItem({
+      id: randomId(),
       peerId,
       peerName: this._peerName(peerId),
       name: safeName(file.name),
       size: file.size,
       mime: file.type || 'application/octet-stream',
-      status: 'queued',
-      bytes: 0,
-      error: '',
-      createdAt: Date.now(),
       file,
-      canceled: false,
-    };
-    this.items.set(id, item);
+    });
+    this.items.set(item.id, item);
     const prev = this.peerQueues.get(peerId) || Promise.resolve();
     const next = prev
       .then(() => this._runOutgoing(item))
@@ -181,7 +199,7 @@ export class FileTransfer {
   }
 
   async _runOutgoing(item) {
-    if (item.canceled) return;
+    if (item.aborted) return;
     if (!this._peerOpen(item.peerId)) {
       this._failOutgoing(item, 'Device disconnected');
       return;
@@ -200,7 +218,7 @@ export class FileTransfer {
     this._touch(true);
 
     const accepted = await this._waitForAccept(item);
-    if (item.canceled) return;
+    if (item.aborted) return;
     if (!accepted) {
       this._failOutgoing(item, item.error || 'No response from device');
       return;
@@ -212,7 +230,7 @@ export class FileTransfer {
     let offset = 0;
     try {
       while (offset < item.size) {
-        if (item.canceled) return;
+        if (item.aborted) return;
         if (!this._peerOpen(item.peerId)) {
           this._failOutgoing(item, 'Device disconnected');
           return;
@@ -224,7 +242,7 @@ export class FileTransfer {
           this._failOutgoing(item, 'Device disconnected');
           return;
         }
-        if (item.canceled) return;
+        if (item.aborted) return;
         if (!this.transport.sendBinary(item.peerId, frameFor(item.id, buf))) {
           this._failOutgoing(item, 'Device disconnected');
           return;
@@ -233,7 +251,7 @@ export class FileTransfer {
         item.bytes = offset;
         this._touch();
       }
-      if (item.canceled) return;
+      if (item.aborted) return;
       if (!this.transport.sendJson(item.peerId, { type: 'file-end', id: item.id, size: item.size })) {
         this._failOutgoing(item, 'Device disconnected');
         return;
@@ -241,7 +259,7 @@ export class FileTransfer {
       item.status = 'sent';
       item.bytes = item.size;
       this._touch(true);
-    } catch (err) {
+    } catch {
       this._failOutgoing(item, 'Could not read file');
     }
   }
@@ -259,7 +277,7 @@ export class FileTransfer {
       const timer = setTimeout(() => finish(false), OFFER_TIMEOUT_MS);
       this.acceptWaiters.set(item.id, {
         resolve: (ok, reason) => {
-          if (!ok && reason && !item.canceled) item.error = reason;
+          if (!ok && reason && !item.aborted) item.error = reason;
           finish(ok);
         },
       });
@@ -267,8 +285,8 @@ export class FileTransfer {
   }
 
   _failOutgoing(item, reason) {
-    if (item.canceled || item.status === 'canceled' || item.status === 'failed') return;
-    item.canceled = true;
+    if (item.aborted || item.status === 'failed') return;
+    item.aborted = true;
     item.status = 'failed';
     item.error = reason;
     this._touch(true);
@@ -284,25 +302,19 @@ export class FileTransfer {
 
   cancel(id) {
     const item = this.items.get(id);
-    if (!item) return;
-    const active =
-      item.status === 'queued' ||
-      item.status === 'offered' ||
-      item.status === 'sending' ||
-      item.status === 'receiving';
-    if (!active) return;
-    item.canceled = true;
+    if (!item || !isTransferActive(item)) return;
+    item.aborted = true;
     if (item.direction === 'out') {
       const wasQueued = item.status === 'queued';
       item.status = 'canceled';
       item.error = '';
       const waiter = this.acceptWaiters.get(id);
       if (waiter) waiter.resolve(false);
-      if (!wasQueued) this.transport.sendJson(item.peerId, { type: 'file-cancel', id, reason: 'canceled' });
+      if (!wasQueued) this._sendCancel(item.peerId, id);
     } else {
       item.status = 'canceled';
       item.chunks = [];
-      this.transport.sendJson(item.peerId, { type: 'file-cancel', id, reason: 'canceled' });
+      this._sendCancel(item.peerId, id);
     }
     this._touch(true);
   }
@@ -327,16 +339,10 @@ export class FileTransfer {
       if (item && item.peerId === peerId) waiter.resolve(false, 'Device disconnected');
     }
     for (const item of this.items.values()) {
-      if (item.peerId !== peerId) continue;
-      if (item.direction === 'out') {
-        if (item.status === 'queued' || item.status === 'offered' || item.status === 'sending') {
-          this._failOutgoing(item, 'Device disconnected');
-          changed = true;
-        }
-      } else if (item.status === 'receiving') {
-        this._failIncoming(item, 'Device disconnected');
-        changed = true;
-      }
+      if (item.peerId !== peerId || !isTransferActive(item)) continue;
+      if (item.direction === 'out') this._failOutgoing(item, 'Device disconnected');
+      else this._failIncoming(item, 'Device disconnected');
+      changed = true;
     }
     this.peerQueues.delete(peerId);
     if (changed) this._touch(true);
@@ -355,10 +361,10 @@ export class FileTransfer {
     if (!frame) return;
     const item = this.items.get(frame.id);
     if (!item || item.direction !== 'in' || item.peerId !== peerId) return;
-    if (item.status !== 'receiving' || item.canceled) return;
+    if (item.status !== 'receiving' || item.aborted) return;
     if (item.bytes + frame.bytes.byteLength > item.size) {
       this._failIncoming(item, 'Transfer too large');
-      this.transport.sendJson(peerId, { type: 'file-cancel', id: item.id, reason: 'incomplete' });
+      this._sendCancel(peerId, item.id, 'incomplete');
       return;
     }
     item.chunks.push(frame.bytes);
@@ -373,15 +379,15 @@ export class FileTransfer {
     const name = safeName(msg.name);
     const mime = typeof msg.mime === 'string' && msg.mime ? msg.mime : 'application/octet-stream';
     if (!Number.isFinite(size) || size < 0) {
-      this.transport.sendJson(peerId, { type: 'file-cancel', id, reason: 'invalid' });
+      this._sendCancel(peerId, id, 'invalid');
       return;
     }
     if (size > MAX_FILE_SIZE) {
-      this.transport.sendJson(peerId, { type: 'file-cancel', id, reason: 'too-large' });
+      this._sendCancel(peerId, id, 'too-large');
       this.onNotify(`${name} is too large to receive. Limit is ${formatBytes(MAX_FILE_SIZE)}.`);
       return;
     }
-    const item = {
+    const item = createItem({
       id,
       direction: 'in',
       peerId,
@@ -390,14 +396,10 @@ export class FileTransfer {
       size,
       mime,
       status: 'receiving',
-      bytes: 0,
-      error: '',
-      createdAt: Date.now(),
       chunks: [],
       blob: null,
       url: null,
-      canceled: false,
-    };
+    });
     this.items.set(id, item);
     this.transport.sendJson(peerId, { type: 'file-accept', id });
     this._touch(true);
@@ -417,7 +419,7 @@ export class FileTransfer {
     const expected = Number(msg.size);
     if ((Number.isFinite(expected) && expected !== item.size) || item.bytes !== item.size) {
       this._failIncoming(item, 'Transfer incomplete');
-      this.transport.sendJson(peerId, { type: 'file-cancel', id: item.id, reason: 'incomplete' });
+      this._sendCancel(peerId, item.id, 'incomplete');
       return;
     }
     item.blob = new Blob(item.chunks, { type: item.mime });
@@ -426,7 +428,6 @@ export class FileTransfer {
       item.url = URL.createObjectURL(item.blob);
     } catch {}
     item.status = 'received';
-    this.transport.sendJson(peerId, { type: 'file-complete', id: item.id, size: item.size });
     this._touch(true);
   }
 
@@ -434,8 +435,8 @@ export class FileTransfer {
     const item = this.items.get(msg.id);
     if (!item || item.peerId !== peerId) return;
     if (item.direction === 'out') {
-      if (item.status === 'canceled' || item.status === 'failed' || item.status === 'sent') return;
-      item.canceled = true;
+      if (!isTransferActive(item)) return;
+      item.aborted = true;
       if (msg.reason === 'canceled') {
         item.status = 'canceled';
         item.error = '';

@@ -8,7 +8,8 @@
 // candidate follows as its own small message. Manual (hand-carried) pairs
 // still embed fully gathered candidates in the single code.
 
-import { randomId } from './identity.js?v=4';
+import { randomId } from './identity.js?v=5';
+import { BUFFER_LOW, waitForWritable } from './channel.js?v=5';
 
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -66,6 +67,14 @@ function candidateToJson(candidate) {
   };
 }
 
+function normalizeMeta(meta) {
+  return {
+    id: meta.id,
+    name: meta.name || 'Device',
+    hue: typeof meta.hue === 'number' ? meta.hue : 210,
+  };
+}
+
 export class Mesh {
   constructor({ self, send, onPeers, onChannelOpen, onChannelClose, onMessage, onBinaryMessage }) {
     this.self = self;
@@ -102,6 +111,10 @@ export class Mesh {
     }
   }
 
+  _isCurrent(peer) {
+    return this.peers.get(peer.id) === peer;
+  }
+
   _emit(env) {
     return Promise.resolve()
       .then(() => this.send(env))
@@ -110,11 +123,7 @@ export class Mesh {
 
   considerPeer(meta) {
     if (this.closed || !meta || !meta.id || meta.id === this.self.id) return;
-    const clean = {
-      id: meta.id,
-      name: meta.name || 'Device',
-      hue: typeof meta.hue === 'number' ? meta.hue : 210,
-    };
+    const clean = normalizeMeta(meta);
     const existing = this.peers.get(clean.id);
     if (existing) {
       if (!existing.pending) {
@@ -161,25 +170,10 @@ export class Mesh {
     }
   }
 
-  waitWritable(peerId, highWater = 512 * 1024) {
+  async waitWritable(peerId, highWater) {
     const peer = this.peers.get(peerId);
-    if (!peer || !peer.dc || peer.dc.readyState !== 'open') return Promise.resolve(false);
-    const dc = peer.dc;
-    if (dc.bufferedAmount < highWater) return Promise.resolve(true);
-    return new Promise((resolve) => {
-      let done = false;
-      let timer = null;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        if (timer) clearTimeout(timer);
-        dc.removeEventListener('bufferedamountlow', onLow);
-        resolve(dc.readyState === 'open');
-      };
-      const onLow = () => finish();
-      timer = setTimeout(finish, 2000);
-      dc.addEventListener('bufferedamountlow', onLow);
-    });
+    if (!peer || !peer.dc) return false;
+    return waitForWritable(peer.dc, highWater);
   }
 
   // Start a manual offer without knowing the other device's id yet.
@@ -199,11 +193,7 @@ export class Mesh {
   async handleSignal(env) {
     if (this.closed || !env || !env.sender || env.sender === this.self.id) return;
     if (env.to && env.to !== this.self.id) return;
-    const meta = {
-      id: env.sender,
-      name: env.name || 'Device',
-      hue: typeof env.hue === 'number' ? env.hue : 210,
-    };
+    const meta = normalizeMeta({ id: env.sender, name: env.name, hue: env.hue });
     try {
       if (env.kind === 'offer') await this._onOffer(meta, env);
       else if (env.kind === 'answer') await this._onAnswer(meta, env);
@@ -242,11 +232,11 @@ export class Mesh {
     this.peers.set(peer.id, peer);
 
     pc.onconnectionstatechange = () => {
-      if (this.peers.get(peer.id) !== peer) return;
+      if (!this._isCurrent(peer)) return;
       if (pc.connectionState === 'failed') this._fail(peer);
     };
     pc.ondatachannel = (ev) => {
-      if (this.peers.get(peer.id) !== peer) {
+      if (!this._isCurrent(peer)) {
         try {
           ev.channel.close();
         } catch {}
@@ -261,7 +251,7 @@ export class Mesh {
     }
 
     peer.negTimer = setTimeout(() => {
-      if (this.peers.get(peer.id) === peer && peer.state === 'negotiating') this._fail(peer);
+      if (this._isCurrent(peer) && peer.state === 'negotiating') this._fail(peer);
     }, peer.manual ? MANUAL_TIMEOUT : NEGOTIATION_TIMEOUT);
 
     this._notify();
@@ -281,7 +271,7 @@ export class Mesh {
     peer.trickleLive = false;
     peer.localIce = [];
     peer.pc.addEventListener('icecandidate', (ev) => {
-      if (this.peers.get(peer.id) !== peer) return;
+      if (!this._isCurrent(peer)) return;
       const cand = candidateToJson(ev.candidate);
       if (!cand) return;
       if (peer.trickleLive) {
@@ -316,7 +306,7 @@ export class Mesh {
     const offer = await peer.pc.createOffer();
     await peer.pc.setLocalDescription(offer);
     if (!peer.trickle) await waitForIce(peer.pc);
-    if (this.peers.get(peer.id) !== peer) return;
+    if (!this._isCurrent(peer)) return;
     await this._emit({
       kind: 'offer',
       to: peer.pending ? null : peer.id,
@@ -344,7 +334,7 @@ export class Mesh {
     const answer = await peer.pc.createAnswer();
     await peer.pc.setLocalDescription(answer);
     if (!peer.trickle) await waitForIce(peer.pc);
-    if (this.peers.get(peer.id) !== peer) return;
+    if (!this._isCurrent(peer)) return;
     await this._emit({
       kind: 'answer',
       to: meta.id,
@@ -384,11 +374,7 @@ export class Mesh {
       this.peers.set(peer.id, peer);
       this._notify();
     }
-    peer.meta = {
-      id: meta.id,
-      name: meta.name || peer.meta.name,
-      hue: typeof meta.hue === 'number' ? meta.hue : peer.meta.hue,
-    };
+    peer.meta = normalizeMeta(meta);
     await peer.pc.setRemoteDescription({ type: 'answer', sdp: env.sdp });
     this._flushRemoteIce(peer);
     this._notify();
@@ -409,9 +395,9 @@ export class Mesh {
   _setupChannel(peer, dc) {
     peer.dc = dc;
     dc.binaryType = 'arraybuffer';
-    dc.bufferedAmountLowThreshold = 128 * 1024;
+    dc.bufferedAmountLowThreshold = BUFFER_LOW;
     dc.onopen = () => {
-      if (this.peers.get(peer.id) !== peer) {
+      if (!this._isCurrent(peer)) {
         try {
           dc.close();
         } catch {}
@@ -471,13 +457,13 @@ export class Mesh {
       try {
         this.onChannelClose(peer.id);
       } catch {}
-      if (this.peers.get(peer.id) === peer) this._fail(peer);
+      if (this._isCurrent(peer)) this._fail(peer);
     };
     dc.onerror = () => {};
   }
 
   _startPing(peer) {
-    this._stopPing(peer);
+    this._clearTimers(peer);
     const tick = () => {
       const dc = peer.dc;
       if (!dc || dc.readyState !== 'open') return;
@@ -495,9 +481,9 @@ export class Mesh {
   }
 
   _fail(peer) {
-    if (this.closed || this.peers.get(peer.id) !== peer) return;
+    if (this.closed || !this._isCurrent(peer)) return;
     if (peer.state === 'failed') return;
-    this._stopPing(peer);
+    this._clearTimers(peer);
     peer.state = 'failed';
     this._notify();
 
@@ -516,7 +502,7 @@ export class Mesh {
     // slow candidate) should never leave two devices stuck on "Waiting".
     const delay = Math.min(600 * 2 ** Math.min(rec.n - 1, 4), 6000);
     peer.recTimer = setTimeout(() => {
-      if (this.closed || this.peers.get(peer.id) !== peer || peer.state !== 'failed') return;
+      if (this.closed || !this._isCurrent(peer) || peer.state !== 'failed') return;
       const meta = { ...peer.meta };
       this._destroyPeer(peer);
       if (this.self.id < meta.id) {
@@ -527,7 +513,7 @@ export class Mesh {
     }, delay);
   }
 
-  _stopPing(peer) {
+  _clearTimers(peer) {
     if (peer.pingTimer) clearInterval(peer.pingTimer);
     peer.pingTimer = null;
     if (peer.negTimer) clearTimeout(peer.negTimer);
@@ -537,8 +523,8 @@ export class Mesh {
   }
 
   _destroyPeer(peer, { silent = false } = {}) {
-    this._stopPing(peer);
-    if (this.peers.get(peer.id) === peer) this.peers.delete(peer.id);
+    this._clearTimers(peer);
+    if (this._isCurrent(peer)) this.peers.delete(peer.id);
     const dc = peer.dc;
     peer.dc = null;
     if (dc) {

@@ -1,8 +1,19 @@
-// Tiny signaling client over MQTT 3.1.1 (WebSocket transport), no libraries.
+// Signaling relay client over MQTT 3.1.1 (WebSocket transport), no libraries.
 //
 // Two public MQTT-over-WebSocket brokers are used in parallel so the handshake
 // still gets through if one is down. The relay only carries small handshake
-// messages (hello/here/offer/answer/bye). Text never goes through it.
+// messages (hello/here/offer/answer/ice/bye). Text and files never go through.
+
+import {
+  encodeConnect,
+  encodeSubscribe,
+  encodePublish,
+  encodePing,
+  encodeDisconnect,
+  readPacket,
+  decodeConnack,
+  decodePublish,
+} from './mqtt.js?v=5';
 
 const DEFAULT_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -40,64 +51,6 @@ export function resolveBrokers(search, hash) {
   return out.length ? out : DEFAULT_BROKERS.slice();
 }
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-
-function varintBytes(n) {
-  const out = [];
-  do {
-    let b = n % 128;
-    n = Math.floor(n / 128);
-    if (n > 0) b |= 128;
-    out.push(b);
-  } while (n > 0);
-  return out;
-}
-
-function strLenPrefixed(str) {
-  const b = encoder.encode(str);
-  return [b.length >> 8, b.length & 0xff, ...b];
-}
-
-function packet(typeByte, body) {
-  return new Uint8Array([typeByte, ...varintBytes(body.length), ...body]);
-}
-
-function connectPacket(clientId) {
-  const body = [
-    0, 4, 0x4d, 0x51, 0x54, 0x54, // protocol name "MQTT"
-    4, // protocol level 3.1.1
-    0x02, // clean session
-    0, KEEPALIVE_SEC,
-    ...strLenPrefixed(clientId),
-  ];
-  return packet(0x10, body);
-}
-
-function subscribePacket(topic, packetId) {
-  const body = [packetId >> 8, packetId & 0xff, ...strLenPrefixed(topic), 0];
-  return packet(0x82, body);
-}
-
-function publishPacket(topic, payload) {
-  const body = [...strLenPrefixed(topic), ...encoder.encode(payload)];
-  return packet(0x30, body);
-}
-
-function decodeVarint(bytes, pos) {
-  let value = 0;
-  let multiplier = 1;
-  let i = pos;
-  for (let count = 0; count < 4; count++) {
-    if (i >= bytes.length) return null;
-    const b = bytes[i++];
-    value += (b & 127) * multiplier;
-    if ((b & 128) === 0) return { value, next: i };
-    multiplier *= 128;
-  }
-  return null;
-}
-
 function randSuffix() {
   try {
     const a = new Uint8Array(3);
@@ -115,8 +68,8 @@ function closeQuietly(ws) {
 }
 
 export class Signaling {
-  constructor({ brokers, base, topic, senderId, onEnvelope, onStatus, timeoutMs = CONNECT_TIMEOUT_MS }) {
-    const list = Array.isArray(brokers) ? brokers : base ? [base] : DEFAULT_BROKERS;
+  constructor({ brokers, topic, senderId, onEnvelope, onStatus, timeoutMs = CONNECT_TIMEOUT_MS }) {
+    const list = Array.isArray(brokers) && brokers.length ? brokers : DEFAULT_BROKERS;
     this.brokers = list.slice();
     this.topic = topic;
     this.senderId = senderId;
@@ -150,9 +103,7 @@ export class Signaling {
   }
 
   _openCount() {
-    let n = 0;
-    for (const conn of this.conns) if (conn.open) n += 1;
-    return n;
+    return this.conns.filter((conn) => conn.open).length;
   }
 
   connect() {
@@ -182,15 +133,14 @@ export class Signaling {
   }
 
   _maybeFailConnect() {
-    if (!this._connectFinish) return;
-    if (this._openCount() > 0) return;
+    if (!this._connectFinish || this._openCount() > 0) return;
     for (const conn of this.conns) if (conn.ws) return;
     this._connectFinish(false);
   }
 
   _open(conn) {
     if (this.closedByUser) return;
-    if (conn.ws && (conn.ws.readyState === 0 || conn.ws.readyState === 1)) return;
+    if (conn.ws && (conn.ws.readyState === WebSocket.CONNECTING || conn.ws.readyState === WebSocket.OPEN)) return;
     if (conn.retryTimer) {
       clearTimeout(conn.retryTimer);
       conn.retryTimer = null;
@@ -210,29 +160,23 @@ export class Signaling {
     ws.onopen = () => {
       if (conn.ws !== ws) return;
       try {
-        ws.send(connectPacket(conn.clientId + (conn.attempt ? 'r' + conn.attempt : '')));
+        ws.send(encodeConnect(conn.clientId + (conn.attempt ? 'r' + conn.attempt : ''), KEEPALIVE_SEC));
       } catch {}
     };
 
     ws.onmessage = (ev) => {
-      if (conn.ws !== ws) return;
-      if (!(ev.data instanceof ArrayBuffer)) return;
+      if (conn.ws !== ws || !(ev.data instanceof ArrayBuffer)) return;
       const chunk = new Uint8Array(ev.data);
       const merged = new Uint8Array(conn.buf.length + chunk.length);
       merged.set(conn.buf, 0);
       merged.set(chunk, conn.buf.length);
       conn.buf = merged;
       let offset = 0;
-      while (true) {
-        const rest = conn.buf.subarray(offset);
-        if (rest.length < 2) break;
-        const hdr = decodeVarint(rest, 1);
-        if (!hdr) break;
-        const total = hdr.next + hdr.value;
-        if (rest.length < total) break;
-        const bytes = rest.subarray(0, total);
-        offset += total;
-        this._handlePacket(conn, ws, bytes);
+      while (offset < conn.buf.length) {
+        const pkt = readPacket(conn.buf.subarray(offset));
+        if (!pkt) break;
+        offset += pkt.size;
+        this._handlePacket(conn, ws, pkt);
       }
       conn.buf = offset >= conn.buf.length ? new Uint8Array(0) : conn.buf.slice(offset);
     };
@@ -254,17 +198,9 @@ export class Signaling {
     };
   }
 
-  _handlePacket(conn, ws, bytes) {
-    const type = bytes[0] >> 4;
-    const flags = bytes[0] & 0x0f;
-    const hdr = decodeVarint(bytes, 1);
-    if (!hdr) return;
-    const body = bytes.subarray(hdr.next);
-
-    if (type === 2) {
-      // CONNACK
-      const rc = body.length > 1 ? body[1] : 1;
-      if (rc !== 0) {
+  _handlePacket(conn, ws, pkt) {
+    if (pkt.type === 2) {
+      if (decodeConnack(pkt.body) !== 0) {
         closeQuietly(ws);
         return;
       }
@@ -274,7 +210,7 @@ export class Signaling {
       // Subscribe before telling the app, so any immediate publish is queued
       // after the SUBSCRIBE on the same socket.
       try {
-        ws.send(subscribePacket(this.topic, 1));
+        ws.send(encodeSubscribe(this.topic, 1));
       } catch {}
       this._startPing(conn);
       this.status = 'open';
@@ -285,26 +221,16 @@ export class Signaling {
       return;
     }
 
-    if (type === 3) {
-      this._onPublish(body, flags);
+    if (pkt.type === 3) {
+      const msg = decodePublish(pkt.flags, pkt.body);
+      if (msg && msg.topic === this.topic) this._onPayload(msg.payload);
       return;
     }
 
-    if (type === 13) {
-      conn.lastPong = Date.now();
-    }
+    if (pkt.type === 13) conn.lastPong = Date.now();
   }
 
-  _onPublish(body, flags) {
-    if (body.length < 2) return;
-    const topicLen = (body[0] << 8) | body[1];
-    if (body.length < 2 + topicLen) return;
-    const topic = decoder.decode(body.subarray(2, 2 + topicLen));
-    if (topic !== this.topic) return;
-    let pos = 2 + topicLen;
-    if (((flags >> 1) & 3) > 0) pos += 2;
-    if (pos > body.length) return;
-    const payload = decoder.decode(body.subarray(pos));
+  _onPayload(payload) {
     let env;
     try {
       env = JSON.parse(payload);
@@ -327,13 +253,13 @@ export class Signaling {
     conn.lastPong = Date.now();
     conn.pingTimer = setInterval(() => {
       const ws = conn.ws;
-      if (!ws || ws.readyState !== 1 || !conn.open) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN || !conn.open) return;
       if (Date.now() - conn.lastPong > PING_INTERVAL_MS * 2.5) {
         closeQuietly(ws);
         return;
       }
       try {
-        ws.send(new Uint8Array([0xc0, 0x00]));
+        ws.send(encodePing());
       } catch {}
     }, PING_INTERVAL_MS);
   }
@@ -350,32 +276,27 @@ export class Signaling {
     }, delay);
   }
 
-  send(env) {
+  _broadcast(env) {
     const payload = JSON.stringify(env);
     let sent = 0;
     for (const conn of this.conns) {
-      if (!conn.open || !conn.ws || conn.ws.readyState !== 1) continue;
+      if (!conn.open || !conn.ws || conn.ws.readyState !== WebSocket.OPEN) continue;
       try {
-        conn.ws.send(publishPacket(this.topic, payload));
+        conn.ws.send(encodePublish(this.topic, payload));
         sent += 1;
       } catch {}
     }
-    if (sent === 0) return Promise.reject(new Error('relay unavailable'));
-    return Promise.resolve();
+    return sent;
+  }
+
+  send(env) {
+    if (this._broadcast(env) > 0) return Promise.resolve();
+    return Promise.reject(new Error('relay unavailable'));
   }
 
   // Best effort goodbye on page unload.
   sendBeacon(env) {
-    const payload = JSON.stringify(env);
-    let sent = false;
-    for (const conn of this.conns) {
-      if (!conn.open || !conn.ws || conn.ws.readyState !== 1) continue;
-      try {
-        conn.ws.send(publishPacket(this.topic, payload));
-        sent = true;
-      } catch {}
-    }
-    return sent;
+    return this._broadcast(env) > 0;
   }
 
   close() {
@@ -396,7 +317,7 @@ export class Signaling {
       if (!ws) continue;
       ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
       try {
-        ws.send(new Uint8Array([0xe0, 0x00]));
+        ws.send(encodeDisconnect());
       } catch {}
       closeQuietly(ws);
     }

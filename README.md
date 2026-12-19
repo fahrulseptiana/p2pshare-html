@@ -39,11 +39,10 @@ Try it locally with `python3 -m http.server 8000` and open `http://localhost:800
 
 ## Files
 
-- `index.html`, `styles.css`: page shell and styles
-- `js/identity.js`: random device id, friendly name, room topic
-- `js/signaling.js`: minimal MQTT over WebSocket signaling client
-- `js/rtc.js`: WebRTC mesh, trickle ICE, deterministic pairing, recovery
-- `js/textsync.js`: shared document, last write wins, chunked transfers
-- `js/filetransfer.js`: peer to peer file sending with progress and cancel
+- `js/app.js`: wiring and lifecycle
+- `js/identity.js`: device id, friendly name, room topic
+- `js/signaling.js`, `js/mqtt.js`: relay connection and MQTT packet codec
+- `js/rtc.js`, `js/channel.js`: WebRTC mesh, pairing, buffer pacing
+- `js/textsync.js`, `js/filetransfer.js`: shared text and file transfer logic
+- `js/ui.js`, `js/fileui.js`, `js/manual.js`: DOM rendering, file cards, manual pairing
 - `js/codec.js`: gzip and base64url packing
-- `js/app.js`: UI wiring

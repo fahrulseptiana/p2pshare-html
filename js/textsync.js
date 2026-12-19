@@ -5,16 +5,16 @@
 // when (rev, sender) is strictly greater than its own. Large documents are
 // split into chunks with backpressure so 1 MB pastes arrive intact.
 
-import { randomId } from './identity.js?v=4';
+import { randomId } from './identity.js?v=5';
+import { waitForWritable } from './channel.js?v=5';
 
 const CHUNK_SIZE = 12000; // characters per chunk message
 const MAX_CHUNKS = 4000; // sanity cap for incoming transfers
 const MAX_TRANSFERS_PER_PEER = 3;
-const HIGH_WATER = 256 * 1024; // pause chunk sends while the buffer is above this
 const MAX_DONE_IDS = 200;
 const DEBOUNCE_MS = 120;
 
-export function compareVersion(a, b) {
+function compareVersion(a, b) {
   if (a.rev !== b.rev) return a.rev - b.rev;
   if (a.sender === b.sender) return 0;
   return a.sender > b.sender ? 1 : -1;
@@ -178,7 +178,7 @@ export class TextSync {
 
   async _sendRaw(dc, obj) {
     if (!dc || dc.readyState !== 'open') return false;
-    await this._waitWritable(dc);
+    await waitForWritable(dc);
     if (!dc || dc.readyState !== 'open') return false;
     try {
       dc.send(JSON.stringify(obj));
@@ -187,22 +187,6 @@ export class TextSync {
       console.warn('[sync] channel send failed', err && err.message ? err.message : err);
       return false;
     }
-  }
-
-  _waitWritable(dc) {
-    if (dc.bufferedAmount < HIGH_WATER) return Promise.resolve();
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        dc.removeEventListener('bufferedamountlow', finish);
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(finish, 1500);
-      dc.addEventListener('bufferedamountlow', finish);
-    });
   }
 
   handleMessage(peerId, msg) {
